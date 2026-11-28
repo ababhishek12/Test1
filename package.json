@@ -1,6 +1,6 @@
 
 {
-  "name": "test1",
+  "name": "test1-collection-noc",
   "version": "1.0.0",
   "description": "Collection NOC Management Application",
   "main": "server.js",
