@@ -2,40 +2,96 @@
 const express = require("express");
 const session = require("express-session");
 const bcrypt = require("bcryptjs");
-const fs = require("fs");
-const path = require("path");
+const { Pool } = require("pg");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-const DATA_FILE = path.join(__dirname, "data.json");
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: {
+    rejectUnauthorized: false
+  }
+});
 
-// Initial login credentials
-const USER_ID = "Abhi@12";
-const PASSWORD = "Password@12";
+const USER_ID = process.env.APP_USER_ID;
+const PASSWORD = process.env.APP_PASSWORD;
 
-const passwordHash = bcrypt.hashSync(PASSWORD, 10);
+const passwordHash = PASSWORD
+  ? bcrypt.hashSync(PASSWORD, 10)
+  : null;
 
-// Middleware
-app.use(express.json());
+app.set("trust proxy", 1);
+app.use(express.json({ limit: "2mb" }));
 
 app.use(
   session({
-    secret: process.env.SESSION_SECRET,
+    secret: process.env.SESSION_SECRET || "missing-secret",
     resave: false,
     saveUninitialized: false,
     cookie: {
       httpOnly: true,
       sameSite: "lax",
-      secure: false,
+      secure: process.env.NODE_ENV === "production",
       maxAge: 30 * 60 * 1000
     }
   })
 );
 
-// Initialize database
-function initializeDatabase() {
-  if (!fs.existsSync(DATA_FILE)) {
+// Validate records
+function validateRecords(records) {
+  if (!Array.isArray(records) || records.length > 10000) {
+    return false;
+  }
+
+  const ids = new Set();
+
+  return records.every((record) => {
+    const valid =
+      record &&
+      Number.isInteger(Number(record.id)) &&
+      Number(record.id) > 0 &&
+      !ids.has(Number(record.id)) &&
+      typeof record.userId === "string" &&
+      record.userId.trim().length > 0 &&
+      record.userId.length <= 50 &&
+      typeof record.userName === "string" &&
+      record.userName.trim().length > 0 &&
+      record.userName.length <= 100 &&
+      Number.isFinite(Number(record.loanAmount)) &&
+      Number(record.loanAmount) >= 0 &&
+      Number.isFinite(Number(record.collectionAmount)) &&
+      Number(record.collectionAmount) >= 0 &&
+      Number(record.loanAmount) <= 1000000000000 &&
+      Number(record.collectionAmount) <= 1000000000000 &&
+      ["Pending", "Completed", "In Progress"].includes(record.nocStatus);
+
+    if (valid) {
+      ids.add(Number(record.id));
+    }
+
+    return valid;
+  });
+}
+
+// Initialize PostgreSQL database
+async function initializeDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS collection_records (
+      id INTEGER PRIMARY KEY,
+      user_id VARCHAR(50) NOT NULL,
+      user_name VARCHAR(100) NOT NULL,
+      loan_amount NUMERIC(15,2) NOT NULL,
+      collection_amount NUMERIC(15,2) NOT NULL,
+      noc_status VARCHAR(20) NOT NULL
+    )
+  `);
+
+  const result = await pool.query(
+    "SELECT COUNT(*) FROM collection_records"
+  );
+
+  if (Number(result.rows[0].count) === 0) {
     const initialData = [
       {
         id: 1,
@@ -63,24 +119,61 @@ function initializeDatabase() {
       }
     ];
 
-    fs.writeFileSync(
-      DATA_FILE,
-      JSON.stringify(initialData, null, 2)
-    );
+    const client = await pool.connect();
+
+    try {
+      await client.query("BEGIN");
+
+      for (const record of initialData) {
+        await client.query(
+          `INSERT INTO collection_records
+          (id, user_id, user_name, loan_amount,
+           collection_amount, noc_status)
+          VALUES ($1, $2, $3, $4, $5, $6)`,
+          [
+            record.id,
+            record.userId,
+            record.userName,
+            record.loanAmount,
+            record.collectionAmount,
+            record.nocStatus
+          ]
+        );
+      }
+
+      await client.query("COMMIT");
+      console.log("Initial records inserted.");
+
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
   }
+
+  console.log("PostgreSQL database initialized successfully.");
 }
 
-initializeDatabase();
+// Read records from PostgreSQL
+async function readRecords() {
+  const result = await pool.query(`
+    SELECT
+      id,
+      user_id AS "userId",
+      user_name AS "userName",
+      loan_amount AS "loanAmount",
+      collection_amount AS "collectionAmount",
+      noc_status AS "nocStatus"
+    FROM collection_records
+    ORDER BY id
+  `);
 
-function readRecords() {
-  return JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
-}
-
-function writeRecords(records) {
-  fs.writeFileSync(
-    DATA_FILE,
-    JSON.stringify(records, null, 2)
-  );
+  return result.rows.map((record) => ({
+    ...record,
+    loanAmount: Number(record.loanAmount),
+    collectionAmount: Number(record.collectionAmount)
+  }));
 }
 
 // Authentication middleware
@@ -104,6 +197,8 @@ app.post("/api/login", async (req, res) => {
   const { userId, password } = req.body;
 
   if (
+    !USER_ID ||
+    !passwordHash ||
     userId !== USER_ID ||
     !password ||
     !(await bcrypt.compare(password, passwordHash))
@@ -156,52 +251,28 @@ app.post("/api/logout", authenticate, (req, res) => {
   });
 });
 
-// Collection NOC page
+// Dashboard page
 app.get("/dashboard", authenticate, (req, res) => {
   res.send(dashboardPage);
 });
 
 // Get all records
-app.get("/api/records", authenticate, (req, res) => {
-  res.json(readRecords());
+app.get("/api/records", authenticate, async (req, res) => {
+  try {
+    const records = await readRecords();
+    res.json(records);
+
+  } catch (error) {
+    console.error("Database read error:", error);
+
+    res.status(500).json({
+      message: "Unable to load records from database."
+    });
+  }
 });
 
-// Validate records before saving
-function validateRecords(records) {
-  if (!Array.isArray(records) || records.length > 10000) {
-    return false;
-  }
-
-  const ids = new Set();
-
-  return records.every((record) => {
-    const valid =
-      record &&
-      Number.isInteger(record.id) &&
-      record.id > 0 &&
-      !ids.has(record.id) &&
-      typeof record.userId === "string" &&
-      record.userId.trim().length > 0 &&
-      record.userId.length <= 50 &&
-      typeof record.userName === "string" &&
-      record.userName.trim().length > 0 &&
-      record.userName.length <= 100 &&
-      Number.isFinite(Number(record.loanAmount)) &&
-      Number(record.loanAmount) >= 0 &&
-      Number.isFinite(Number(record.collectionAmount)) &&
-      Number(record.collectionAmount) >= 0 &&
-      Number(record.loanAmount) <= 1000000000000 &&
-      Number(record.collectionAmount) <= 1000000000000 &&
-      ["Pending", "Completed", "In Progress"].includes(record.nocStatus);
-
-    if (valid) ids.add(record.id);
-
-    return valid;
-  });
-}
-
-// Save all changes
-app.put("/api/records", authenticate, (req, res) => {
+// Save all records permanently
+app.put("/api/records", authenticate, async (req, res) => {
   const records = req.body.records;
 
   if (!validateRecords(records)) {
@@ -210,26 +281,48 @@ app.put("/api/records", authenticate, (req, res) => {
     });
   }
 
-  const cleanedRecords = records.map((record) => ({
-    id: record.id,
-    userId: record.userId.trim(),
-    userName: record.userName.trim(),
-    loanAmount: Number(record.loanAmount),
-    collectionAmount: Number(record.collectionAmount),
-    nocStatus: record.nocStatus
-  }));
+  const client = await pool.connect();
 
   try {
-    writeRecords(cleanedRecords);
+    await client.query("BEGIN");
+
+    await client.query("DELETE FROM collection_records");
+
+    for (const record of records) {
+      await client.query(
+        `INSERT INTO collection_records
+        (id, user_id, user_name, loan_amount,
+         collection_amount, noc_status)
+        VALUES ($1, $2, $3, $4, $5, $6)`,
+        [
+          Number(record.id),
+          record.userId.trim(),
+          record.userName.trim(),
+          Number(record.loanAmount),
+          Number(record.collectionAmount),
+          record.nocStatus
+        ]
+      );
+    }
+
+    await client.query("COMMIT");
 
     res.json({
       success: true,
-      message: "Changes saved successfully."
+      message: "Changes saved permanently."
     });
+
   } catch (error) {
+    await client.query("ROLLBACK");
+
+    console.error("Database save error:", error);
+
     res.status(500).json({
       message: "Unable to save records."
     });
+
+  } finally {
+    client.release();
   }
 });
 
@@ -499,10 +592,6 @@ td input, td select {
   border-radius: 4px;
 }
 
-.status {
-  font-weight: bold;
-}
-
 #message {
   margin-top: 15px;
   font-weight: bold;
@@ -605,9 +694,7 @@ function createCellInput(value, type, field) {
     const record = records.find(r => r.id === id);
 
     if (record) {
-      record[field] = type === "number"
-        ? input.value
-        : input.value;
+      record[field] = input.value;
       updateSummary();
     }
   });
@@ -666,7 +753,10 @@ function renderTable() {
       if (confirm("Are you sure you want to delete this record?")) {
         records = records.filter(r => r.id !== record.id);
         renderTable();
-        showMessage("Record removed. Click Save Changes to confirm.", "green");
+        showMessage(
+          "Record removed. Click Save Changes to confirm.",
+          "green"
+        );
       }
     });
 
@@ -708,7 +798,10 @@ function addRecord() {
   });
 
   renderTable();
-  showMessage("New record added. Complete the details and save.", "green");
+  showMessage(
+    "New record added. Complete the details and save.",
+    "green"
+  );
 }
 
 function showMessage(message, color) {
@@ -737,6 +830,7 @@ async function loadRecords() {
     ) + 1;
 
     renderTable();
+
   } catch (error) {
     showMessage(error.message, "red");
   }
@@ -763,7 +857,11 @@ async function saveRecords() {
       throw new Error(result.message || "Save failed.");
     }
 
-    showMessage("All changes saved successfully!", "green");
+    showMessage(
+      "All changes saved successfully!",
+      "green"
+    );
+
     await loadRecords();
 
   } catch (error) {
@@ -782,12 +880,12 @@ async function logout() {
     } else {
       showMessage("Unable to logout. Please try again.", "red");
     }
+
   } catch (error) {
     showMessage("Server connection failed.", "red");
   }
 }
 
-// Check session and load dashboard
 async function initializeDashboard() {
   try {
     const response = await fetch("/api/session");
@@ -798,6 +896,7 @@ async function initializeDashboard() {
     }
 
     await loadRecords();
+
   } catch (error) {
     window.location.replace("/");
   }
@@ -810,10 +909,34 @@ initializeDashboard();
 </html>
 `;
 
-// Start server
-app.listen(PORT, () => {
-  console.log("--------------------------------");
-  console.log("Test1 Application Started");
-  console.log("URL: http://localhost:" + PORT);
-  console.log("--------------------------------");
-});
+// Start server after database initialization
+async function startServer() {
+  try {
+    if (
+      !process.env.DATABASE_URL ||
+      !process.env.SESSION_SECRET ||
+      !USER_ID ||
+      !PASSWORD
+    ) {
+      throw new Error(
+        "Missing DATABASE_URL, SESSION_SECRET, APP_USER_ID or APP_PASSWORD."
+      );
+    }
+
+    await initializeDatabase();
+
+    app.listen(PORT, () => {
+      console.log("--------------------------------");
+      console.log("Test1 Application Started");
+      console.log("PostgreSQL Connected");
+      console.log("Port: " + PORT);
+      console.log("--------------------------------");
+    });
+
+  } catch (error) {
+    console.error("Application startup failed:", error);
+    process.exit(1);
+  }
+}
+
+startServer();
