@@ -1,1 +1,15 @@
-npm install pg
+{
+  "name": "test1",
+  "version": "1.0.0",
+  "description": "Collection NOC Application",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "express": "^4.21.2",
+    "express-session": "^1.18.1",
+    "pg": "^8.16.3"
+  }
+}
