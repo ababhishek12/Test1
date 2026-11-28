@@ -939,4 +939,237 @@ async function startServer() {
   }
 }
 
+// ==========================================
+// POSTGRESQL DATABASE VIEWER
+// ==========================================
+
+// Display database viewer page
+app.get("/database", authenticate, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = 'public'
+      AND table_type = 'BASE TABLE'
+      ORDER BY table_name
+    `);
+
+    const tables = result.rows;
+
+    res.send(`
+      <!DOCTYPE html>
+      <html>
+      <head>
+        <title>Test1 - Database Viewer</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+          body {
+            font-family: Arial, sans-serif;
+            background: #f1f4f9;
+            margin: 0;
+            color: #26364a;
+          }
+
+          header {
+            background: #183b70;
+            color: white;
+            padding: 20px;
+          }
+
+          main {
+            max-width: 1100px;
+            margin: 30px auto;
+            padding: 20px;
+          }
+
+          .card {
+            background: white;
+            padding: 20px;
+            border-radius: 10px;
+            margin-bottom: 20px;
+            overflow-x: auto;
+          }
+
+          button {
+            background: #1765b1;
+            color: white;
+            border: none;
+            padding: 10px 16px;
+            border-radius: 5px;
+            cursor: pointer;
+            margin: 5px;
+          }
+
+          button:hover {
+            background: #104b88;
+          }
+
+          table {
+            border-collapse: collapse;
+            width: 100%;
+            min-width: 600px;
+          }
+
+          th, td {
+            padding: 12px;
+            border-bottom: 1px solid #ddd;
+            text-align: left;
+          }
+
+          th {
+            background: #eaf0f8;
+          }
+
+          #message {
+            margin: 10px 0;
+          }
+        </style>
+      </head>
+
+      <body>
+        <header>
+          <h2>Test1 - PostgreSQL Database Viewer</h2>
+          <p>Database: collection_db</p>
+        </header>
+
+        <main>
+          <div class="card">
+            <h3>Available Database Tables</h3>
+            <div id="tables">
+              ${tables.map(table => `
+                <button onclick="loadTable('${table.table_name}')">
+                  ${table.table_name}
+                </button>
+              `).join("")}
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 id="tableTitle">Select a table to view records</h3>
+            <p id="message"></p>
+            <div id="tableData"></div>
+          </div>
+
+          <button onclick="location.href='/dashboard'">
+            Back to Dashboard
+          </button>
+        </main>
+
+        <script>
+          async function loadTable(tableName) {
+            const message = document.getElementById("message");
+            const output = document.getElementById("tableData");
+
+            message.textContent = "Loading records...";
+            output.innerHTML = "";
+
+            try {
+              const response = await fetch(
+                "/api/database/table/" + encodeURIComponent(tableName)
+              );
+
+              const result = await response.json();
+
+              if (!response.ok) {
+                throw new Error(result.message || "Unable to load table.");
+              }
+
+              document.getElementById("tableTitle").textContent =
+                "Table: " + tableName;
+
+              if (!result.rows.length) {
+                output.textContent = "No records found.";
+              } else {
+                const table = document.createElement("table");
+                const thead = document.createElement("thead");
+                const tbody = document.createElement("tbody");
+
+                const headerRow = document.createElement("tr");
+
+                result.columns.forEach(column => {
+                  const th = document.createElement("th");
+                  th.textContent = column;
+                  headerRow.appendChild(th);
+                });
+
+                thead.appendChild(headerRow);
+
+                result.rows.forEach(record => {
+                  const row = document.createElement("tr");
+
+                  result.columns.forEach(column => {
+                    const cell = document.createElement("td");
+                    cell.textContent = record[column] ?? "";
+                    row.appendChild(cell);
+                  });
+
+                  tbody.appendChild(row);
+                });
+
+                table.appendChild(thead);
+                table.appendChild(tbody);
+                output.appendChild(table);
+              }
+
+              message.textContent =
+                "Total records: " + result.rows.length;
+
+            } catch (error) {
+              message.textContent = error.message;
+            }
+          }
+        </script>
+      </body>
+      </html>
+    `);
+
+  } catch (error) {
+    console.error("Database viewer error:", error);
+
+    res.status(500).send("Unable to open database viewer.");
+  }
+});
+
+// Secure API for viewing database tables
+app.get(
+  "/api/database/table/:tableName",
+  authenticate,
+  async (req, res) => {
+    try {
+      const tableName = req.params.tableName;
+
+      const result = await pool.query(
+        `SELECT table_name
+         FROM information_schema.tables
+         WHERE table_schema = 'public'
+         AND table_type = 'BASE TABLE'
+         AND table_name = $1`,
+        [tableName]
+      );
+
+      if (result.rows.length === 0) {
+        return res.status(404).json({
+          message: "Table not found."
+        });
+      }
+
+      const tableResult = await pool.query(
+        `SELECT * FROM public."${tableName.replace(/"/g, '""')}" LIMIT 500`
+      );
+
+      res.json({
+        columns: tableResult.fields.map(field => field.name),
+        rows: tableResult.rows
+      });
+
+    } catch (error) {
+      console.error("Database table error:", error);
+
+      res.status(500).json({
+        message: "Unable to retrieve database records."
+      });
+    }
+  }
+);
+
 startServer();
